@@ -21,7 +21,6 @@
 10. [Key Engineering Decisions](#10-key-engineering-decisions)
 11. [Testing](#11-testing)
 12. [How to Run Locally](#12-how-to-run-locally)
-13. [AI Resume Reference Block](#13-ai-resume-reference-block)
 
 ---
 
@@ -32,7 +31,7 @@ matching list of image prompts — into a finished, narrated 1080p video: TTS vo
 per-line prosody, one AI-generated image per scene, a cinematic finish pass, crossfades, and
 two-pass EBU R128 loudness normalization.
 
-It is built around one hard constraint: **every stage is idempotent and cached.** A 69-scene
+It is built around one hard constraint: **every stage is cached by content.** A 69-scene
 render is a multi-hour, real-money job (image generation costs ~$0.019/image). A crash at
 scene 50 must resume at scene 50, not restart from zero — so nothing in the pipeline assumes
 a clean run.
@@ -49,7 +48,7 @@ touched to make a video.
 | Concern | Technology | Notes |
 |---|---|---|
 | Language | Python | 3.13 |
-| TTS | edge-tts | 7.2.8 — free, keyless, `hi-IN-SwaraNeural` voice |
+| TTS | edge-tts | 7.3.1 — free, keyless, `hi-IN-SwaraNeural` voice |
 | Image generation | fal.ai — FLUX.2 Turbo (Black Forest Labs) | default provider; pluggable, Gemini kept as fallback |
 | HTTP | requests | 2.34.2 |
 | Image I/O / validation | Pillow | 12.3.0 |
@@ -78,7 +77,8 @@ input/Visuals.txt   ─┴─▶ parse ─▶ TTS ─▶ timing ─▶ images �
 | 4. Upscale | `src/upscale.py` | Auto-skips: sources (2048×1152) already meet the working resolution. Real-ESRGAN 4× kept only for the case where sources are smaller. |
 | 5. Assemble | `src/assemble.py` | Per-scene `zoompan` motion clip → cinematic finish filter chain → `xfade` crossfade chain → mux with two-pass EBU R128 loudness-normalized audio (`src/loudness.py`, target −14 LUFS). |
 
-**Every stage is idempotent and cached** — a rerun after a crash only redoes what's missing.
+**Every stage is cached by a hash of its inputs** — a rerun after a crash, or after editing the
+script, only redoes what changed (see §10).
 
 ---
 
@@ -91,23 +91,26 @@ ai-video-pipeline/
 │   ├── make-video.md          the /make-video conversational workflow
 │   └── setup.md               environment install workflow
 ├── src/
-│   ├── config.py               single source of truth: paths, voice, provider, filters (235 lines)
-│   ├── parse.py                Script.txt + Visuals.txt → scenes.json (189 lines)
+│   ├── config.py               single source of truth: paths, voice, provider, filters
+│   ├── parse.py                Script.txt + Visuals.txt → scenes.json
 │   ├── tts.py / audio.py       edge-tts synthesis + silence insertion (69 + 46 lines)
-│   ├── timing.py                ffprobe-measured scene durations (64 lines)
-│   ├── images.py                pluggable image providers + error classification (516 lines)
-│   ├── upscale.py               Real-ESRGAN fallback, GPU tile-size retry (143 lines)
-│   ├── assemble.py              zoompan + xfade + loudness mux (153 lines)
-│   ├── loudness.py              two-pass EBU R128 normalization (47 lines)
-│   ├── render.py                CLI entrypoint, orchestrates all stages (113 lines)
-│   ├── doctor.py                environment preflight check (290 lines)
-│   ├── watch.py                 auto-rerun on input/ change (86 lines)
-│   ├── forensics.py             QA: LUFS, pitch variation, motion metrics (144 lines)
-│   ├── ffmpeg_utils.py           locates ffmpeg/ffprobe on PATH incl. winget (32 lines)
-│   └── silence.py               silence-clip generation for [pause] (26 lines)
-├── tests/
-│   ├── test_assemble.py         xfade offset math — needs ffmpeg (107 lines)
-│   └── test_images.py           error-classifier tests — no network needed (448 lines)
+│   ├── timing.py                ffprobe-measured scene durations
+│   ├── images.py                pluggable image providers + error classification
+│   ├── upscale.py               Real-ESRGAN fallback, GPU tile-size retry
+│   ├── assemble.py              zoompan + xfade + loudness mux
+│   ├── loudness.py              two-pass EBU R128 normalization
+│   ├── render.py                CLI entrypoint, orchestrates all stages
+│   ├── doctor.py                environment preflight check
+│   ├── watch.py                 auto-rerun on input/ change
+│   ├── forensics.py             QA: LUFS, pitch variation, motion metrics
+│   ├── ffmpeg_utils.py           locates ffmpeg/ffprobe on PATH incl. winget
+│   ├── silence.py               silence-clip generation for [pause]
+│   ├── cache.py                 content hashes + atomic writes for every stage
+│   ├── parallel.py              capped thread pool with fail-fast
+│   └── ratelimit.py             thread-safe shared image rate limiter
+├── tests/                       pytest suite: cache + invalidation matrix, parse, timing, doctor,
+│                                 provider retry matrix, ffmpeg layer, pools (no network, no credits)
+├── bench/                       parallel-stage benchmark script + results
 ├── input/                      Script.txt + Visuals.txt (gitignored, per-video)
 ├── build/                      all intermediates: audio, images, scene clips (gitignored)
 ├── output/                     finished videos (gitignored)
@@ -296,8 +299,9 @@ python src/watch.py                          # auto-rerun pipeline on input/ cha
 python src/forensics.py                      # QA: LUFS, pitch/F0 variation, motion metrics
 ```
 
-Optional `render.py` flags: `--label` names the merged intermediates, `--out` overrides the
-output path. Output lands in `output/`; every intermediate lands in `build/` (the resume
+Optional `render.py` flags: `--label` names the output file, `--out` overrides the
+output path, `--tts-workers N` / `--clip-workers N` set how many speech lines / scene clips run at
+once (defaults: 4, and about half the CPU cores). Output lands in `output/`; every intermediate lands in `build/` (the content-hash
 cache — never delete it mid-project).
 
 **Claude Code path** (no code touched at all):
@@ -310,25 +314,27 @@ cache — never delete it mid-project).
 
 ## 10. Key Engineering Decisions
 
-**Idempotent, cached stages throughout.** Every stage checks for existing output before doing
-work. A crash 50 scenes into a 69-scene run is resumed by rerunning the exact same command —
-never a restart from zero. This is the single decision the rest of the architecture serves.
+**Content-hash caching.** Every output is named by a short hash of everything that affects it
+(speech: text + prosody + voice; image: full prompt + provider settings + seed; clip: picture +
+narration length + motion + fps/filters; and so on, each with a per-stage version string), and a
+stage skips when its exact file exists. A crash 50 scenes into a 69-scene run resumes by
+rerunning the same command, and editing the script re-runs only what changed. This replaced
+caching by scene *number*, which silently reused stale files: editing scene 3's text kept the old
+voiceover, and inserting a scene shifted every later scene onto the previous scene's audio and
+picture with no error. Files are written to a temp name and moved into place (`os.replace`), so a
+crash can't leave a half-written file that looks valid. Old index-named files are ignored, never
+deleted.
 
-**Failure classification over blanket retry.** See [Error Classification](#7-error-classification--the-part-thats-actually-tested)
-— deterministic failures (bad key, no credit, rejected request) fail immediately with the
-real reason; only genuinely transient failures (rate limits, 5xx) get exponential backoff.
+**Capped pools, a shared image limiter, and images stay sequential.** Speech lines and scene clips
+run on a plain `ThreadPoolExecutor` with a worker cap (`--tts-workers`, default 4;
+`--clip-workers`, default about half the cores); the first failure cancels pending work and
+re-raises the original error. Images are not parallelized: the provider limit is one request per
+6 seconds, enforced by a thread-safe limiter shared by every provider object. Measured with real
+edge-tts (12 lines, 3 runs, one laptop): 15.86 s median with 1 worker vs 3.91 s with 4; network
+latency varies. Clip-rendering speedup is not measured yet (the first attempt was invalid).
 
-**Pluggable image provider via an abstract base class**, paid for up front because it had
-already been needed twice by the time it was written — a plain function would have meant a
-rewrite on the third provider death, not a one-line config change.
-
-**Cinematic finish as four stacked, independently-justified filters** (sharpen, contrast/
-saturation S-curve, vignette, temporal film grain) applied to the *final* frame after
-zoompan — not before, so the pipeline sharpens what's actually shown rather than a version
-the zoom will re-soften. Each was A/B-picked by eye on two representative scenes rather than
-guessed at.
-
-**Per-scene zoompan motion variants** selected by `scene index % 3`, because pure center
+**Per-scene zoompan motion variants** chosen from each picture's content hash (not its position, so moving a scene never changes its
+motion or re-renders its clip), because pure center
 zoom-in across 69 consecutive clips read as visually monotonous against a reference video
 that varies its motion.
 
@@ -347,17 +353,24 @@ confirmed or ruled out rather than argued about.
 ## 11. Testing
 
 ```bash
-python tests/test_assemble.py   # xfade offset math — needs ffmpeg installed
-python tests/test_images.py     # image-API error classification — no network, no ffmpeg
+pip install -r requirements-dev.txt    # adds pytest
+python -m pytest                       # everything (media tests need ffmpeg)
+python src/doctor.py                   # preflight; also runs a fast pytest selection
 ```
 
-Plain `assert` statements, no pytest dependency — keeps the test runner itself part of the
-small, dependency-light core rather than an optional extra.
+No network and no credits: providers are fakes, and the media tests use tiny synthetic clips with
+real ffmpeg. The two original files still run standalone (`python tests/test_images.py`).
 
-| File | Covers |
+| Area | Covers |
 |---|---|
-| `test_assemble.py` | `compute_offsets()` — the crossfade timing math where a silent bug would cascade through every join in the render |
-| `test_images.py` | The full HTTP-status → exception classification table above, tested against real recorded response bodies from failures that actually shipped |
+| cache + invalidation matrix | stable hashes, atomic writes, and counting real stage runs when a line/prompt is edited, a scene is inserted/reordered/deleted, or fps/seed/voice/loudness changes |
+| `parse.py`, `timing.py`, `doctor.py` | mismatched timestamps, directives and pauses; measured durations; missing ffmpeg/key reported |
+| image providers | the full HTTP-status → retry / fail-fast matrix for fal and Gemini, backoff checked |
+| ffmpeg layer | argument lists only, `-nostdin`, real-duration xfade offsets, explicit 48 kHz loudnorm output |
+| pools + limiter | worker cap, no duplicate requests, resume after a crash, fail-fast cancel, shared rate limit |
+
+Not covered yet: an end-to-end render test with audio/video drift measurement, and a measured
+clip-rendering speedup.
 
 ---
 
@@ -389,57 +402,3 @@ python src/render.py --all
 
 A full ~69-scene run takes **1–2 hours**. Cost is roughly **$1.30** in image-generation API
 calls at the default FLUX.2 Turbo settings.
-
----
-
-## 13. AI Resume Reference Block
-
-> Paste this entire block when asking any AI to help write or update the ai-video-pipeline
-> entry in your resume, portfolio, or LinkedIn.
-
----
-
-**Project:** ai-video-pipeline
-**GitHub:** https://github.com/harshcode1/ai-video-pipeline
-**Type:** CLI tool / automation pipeline (Python)
-
-**One-line description:**
-A resumable, idempotent pipeline that turns a timestamped narration script and image-prompt
-list into a finished, loudness-normalized 1080p narrated video — chaining free TTS, a
-pluggable paid image-generation provider, and local ffmpeg, with a Claude Code slash-command
-front end for a fully conversational, no-code workflow.
-
-**Tech stack:**
-Python 3.13, edge-tts, fal.ai (FLUX.2 Turbo) / Google Gemini (pluggable), requests, Pillow,
-watchdog, ffmpeg/ffprobe, Real-ESRGAN (fallback), Claude Code slash commands
-
-**Core features:**
-- Timestamp-joined narration + image-prompt input format with bracketed prosody/pause directives
-- Per-line TTS prosody (whisper, dramatic, curious, thoughtful) via edge-tts, with real inserted silence for pauses
-- Pluggable image-generation provider (abstract base class) — switched providers twice in production without a rewrite
-- Per-scene zoompan motion with 3 rotating variants, cinematic finish filter chain (sharpen, color grade, vignette, film grain)
-- xfade crossfade chain with two-pass EBU R128 loudness-normalized audio mux
-- Every stage idempotent and disk-cached — a crash mid-render resumes rather than restarting
-- `doctor.py` environment preflight check (ffmpeg, deps, API key, disk space, unit tests)
-- `forensics.py` QA tool: quantifies audio expressiveness (F0 variation, dynamic range) and video motion (inter-frame difference)
-- Claude Code `/make-video` slash command drives the entire process conversationally, including a 45-second sample render for approval before committing to a multi-hour full run
-
-**Technical highlights:**
-- Failure classification over blanket retry: HTTP error responses are classified (bad key, zero quota, rejected request, real rate limit) so deterministic failures fail immediately with the real cause instead of burning 6 retries on an unattended multi-hour job
-- Defensive JSON parsing for an undocumented API response shape — walks the tree for the first plausible base64 image blob rather than hard-coding a guessed field path
-- Documented, dated provider migration: moved twice (Pollinations → Gemini → fal.ai/FLUX.2 Turbo) as each prior provider's free tier died mid-project, cutting image cost ~8× and render time ~50 minutes along the way
-- `compute_offsets()` crossfade timing math is unit-tested — a silent bug there would cascade through every scene join in a 69-scene video
-- Small, pure-python core `requirements.txt`; heavier QA dependencies (numpy, librosa, opencv) isolated in a separate requirements file never imported by an actual render
-
-**Numbers to use in resume bullets:**
-- ~2,000 lines across 15 pipeline modules
-- 6-stage pipeline (parse → TTS → timing → images → upscale → assemble)
-- ~69 scenes per typical video, 1–2 hour full render
-- ~$1.30 cost per 69-scene video (default provider)
-- 2 image providers survived, 1 abstraction layer, 0 rewrites
-- 448-line test suite for API error classification alone
-
----
-
-*Wiki maintained by [harshcode1](https://github.com/harshcode1)*
-*Last updated: September 2026*
