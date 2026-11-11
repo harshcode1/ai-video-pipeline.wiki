@@ -56,7 +56,7 @@ touched to make a video.
 | Video/audio engine | ffmpeg / ffprobe | external binary, not a Python package |
 | Local upscaling (fallback only) | Real-ESRGAN (ncnn-vulkan) | auto-skips now that sources are already high-res |
 | QA/forensics (optional) | numpy, librosa, opencv, praat-parselmouth | isolated in `requirements-forensics.txt`, never imported by a render |
-| Testing | plain `assert` | no pytest dependency |
+| Testing | pytest | 265 tests, no network or API credits needed (fake providers + tiny synthetic ffmpeg clips) |
 | Orchestration | Claude Code slash commands | `.claude/commands/make-video.md`, `setup.md` |
 
 ---
@@ -93,7 +93,7 @@ ai-video-pipeline/
 ├── src/
 │   ├── config.py               single source of truth: paths, voice, provider, filters
 │   ├── parse.py                Script.txt + Visuals.txt → scenes.json
-│   ├── tts.py / audio.py       edge-tts synthesis + silence insertion (69 + 46 lines)
+│   ├── tts.py / audio.py       edge-tts synthesis + silence insertion (75 + 78 lines)
 │   ├── timing.py                ffprobe-measured scene durations
 │   ├── images.py                pluggable image providers + error classification
 │   ├── upscale.py               Real-ESRGAN fallback, GPU tile-size retry
@@ -150,7 +150,7 @@ class ImageRequestRejectedError(RuntimeError): ...
 class ImageQuotaError(RuntimeError): ...
 ```
 An abstract `ImageProvider` interface backs two concrete providers (fal.ai FLUX.2 Turbo,
-Google Gemini) selected by one config flag (`IMAGE_PROVIDER`). At 516 lines this is by far
+Google Gemini) selected by one config flag (`IMAGE_PROVIDER`). At 421 lines this is by far
 the largest module in the pipeline — deliberately over-built, because two providers already
 died mid-project in the same month, so the cost of a provider swap mattered more here than
 anywhere else in the codebase.
@@ -230,7 +230,7 @@ times both wastes minutes and buries the real cause:
 | 400 (other) | `ImageRequestRejectedError` | fail immediately, response body preserved |
 | 5xx | — | exponential backoff, retry |
 
-Every case in `test_images.py` (448 lines, no network or ffmpeg required) is a bug that
+Every case in `test_images.py` (25 tests, 344 lines, no network or ffmpeg required) is a bug that
 actually shipped:
 - A bad key arrives as HTTP **400**, not 401/403 — and used to be retried six times under the
   wrong label before this classifier existed.
@@ -360,6 +360,11 @@ python src/doctor.py                   # preflight; also runs a fast pytest sele
 
 No network and no credits: providers are fakes, and the media tests use tiny synthetic clips with
 real ffmpeg. The two original files still run standalone (`python tests/test_images.py`).
+
+**Current size: 265 tests across 21 files (about 2,400 lines of tests against about 2,100 lines of
+pipeline code in `src/`), all passing.** The largest groups are the cache layers (audio, image, clip, upscale,
+final keys and the invalidation matrix: about 100 tests) and the image-provider failure matrix
+(`test_images.py` + `test_provider_errors.py`: 35 tests).
 
 | Area | Covers |
 |---|---|
